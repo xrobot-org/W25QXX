@@ -8,6 +8,7 @@ depends: []
 // clang-format on
 
 #include <algorithm>
+#include <chrono>
 #include <cstring>
 #include <memory>
 
@@ -17,7 +18,6 @@ depends: []
 #include "libxr_def.hpp"
 #include "libxr_type.hpp"
 #include "logger.hpp"
-#include "semaphore.hpp"
 #include "spi.hpp"
 #include "thread.hpp"
 #include "timebase.hpp"
@@ -184,16 +184,18 @@ class W25QXX
   W25QXX(
       LibXR::SPI& spi,
       LibXR::GPIO& cs)
+      : spi_dev_(spi.RegisterDevice(&cs, false)),
+        spi_lock_(LibXR::MakeSync(spi_dev_.Lock)),
+        sync_rw_(LibXR::MakeSync(spi_dev_.ReadAndWrite, std::chrono::milliseconds{32}))
   {
-    spi_ = std::addressof(spi);
-    spi_cs_ = std::addressof(cs);
+    cs.Write(true);
 
-    spi_->SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::LOW,
-                     .clock_phase = LibXR::SPI::ClockPhase::EDGE_1});
-
-    spi_cs_->SetConfig({.direction = LibXR::GPIO::Direction::OUTPUT_PUSH_PULL,
-                        .pull = LibXR::GPIO::Pull::NONE});
-    spi_cs_->Write(true);
+    {
+      auto lock_guard = spi_lock_();
+      ASSERT(lock_guard.Error() == LibXR::ErrorCode::OK);
+      spi_dev_.GetBus().SetConfig({.clock_polarity = LibXR::SPI::ClockPolarity::LOW,
+                                   .clock_phase = LibXR::SPI::ClockPhase::EDGE_1});
+    }
 
     auto ans = Init();
     while (!ans)
@@ -265,12 +267,20 @@ class W25QXX
    */
   LibXR::ErrorCode WriteCmd(Command cmd, LibXR::ConstRawData data)
   {
-    spi_cs_->Write(false);
+    if (data.size_ > 0U && data.addr_ == nullptr)
+    {
+      return LibXR::ErrorCode::PTR_NULL;
+    }
+    if (data.size_ > WRITE_BUFFER_SIZE - 1U)
+    {
+      return LibXR::ErrorCode::SIZE_ERR;
+    }
     write_buffer_[0] = static_cast<uint8_t>(cmd);
-    memcpy(write_buffer_ + 1, data.addr_, data.size_);
-    auto ans = spi_->Write({write_buffer_, data.size_ + 1}, spi_op_);
-    spi_cs_->Write(true);
-    return ans;
+    if (data.size_ > 0U)
+    {
+      memcpy(write_buffer_ + 1, data.addr_, data.size_);
+    }
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(write_buffer_, data.size_ + 1));
   }
 
   /**
@@ -286,12 +296,22 @@ class W25QXX
    */
   LibXR::ErrorCode ReadCmd(Command cmd, LibXR::RawData data)
   {
-    spi_cs_->Write(false);
+    if (data.size_ > 0U && data.addr_ == nullptr)
+    {
+      return LibXR::ErrorCode::PTR_NULL;
+    }
+    if (data.size_ > BUFFER_SIZE)
+    {
+      return LibXR::ErrorCode::SIZE_ERR;
+    }
     write_buffer_[0] = static_cast<uint8_t>(cmd);
-    auto ans = spi_->ReadAndWrite({read_buffer_, data.size_ + 1},
-                                  {write_buffer_, data.size_ + 1}, spi_op_);
-    spi_cs_->Write(true);
-    memcpy(data.addr_, read_buffer_ + 1, data.size_);
+    memset(write_buffer_ + 1, 0, data.size_);
+    auto ans = sync_rw_(LibXR::RawData(read_buffer_, data.size_ + 1),
+                        LibXR::ConstRawData(write_buffer_, data.size_ + 1));
+    if (ans == LibXR::ErrorCode::OK && data.size_ > 0U)
+    {
+      memcpy(data.addr_, read_buffer_ + 1, data.size_);
+    }
     return ans;
   }
 
@@ -316,12 +336,14 @@ class W25QXX
     write_buffer_[2] = static_cast<uint8_t>(addr >> 8);
     write_buffer_[3] = static_cast<uint8_t>(addr >> 0);
     write_buffer_[4] = 0x00;
+    memset(write_buffer_ + 5, 0, len);
 
-    spi_cs_->Write(false);
     auto ans =
-        spi_->ReadAndWrite({read_buffer_, len + 5}, {write_buffer_, len + 5}, spi_op_);
-    spi_cs_->Write(true);
-    memcpy(buf, read_buffer_ + 5, len);
+        sync_rw_(LibXR::RawData(read_buffer_, len + 5), LibXR::ConstRawData(write_buffer_, len + 5));
+    if (ans == LibXR::ErrorCode::OK && len > 0 && buf != nullptr)
+    {
+      memcpy(buf, read_buffer_ + 5, len);
+    }
     return ans;
   }
 
@@ -414,9 +436,7 @@ class W25QXX
     write_buffer_[3] = static_cast<uint8_t>(addr >> 0);
     memcpy(write_buffer_ + 4, buf, len);
 
-    spi_cs_->Write(false);
-    ans = spi_->Write({write_buffer_, len + 4}, spi_op_);
-    spi_cs_->Write(true);
+    ans = sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(write_buffer_, len + 4));
     if (ans != LibXR::ErrorCode::OK) return ans;
 
     return WaitBusy(1, 10);
@@ -432,10 +452,7 @@ class W25QXX
   LibXR::ErrorCode WriteEnable()
   {
     write_buffer_[0] = static_cast<uint8_t>(Command::WriteEnable);
-    spi_cs_->Write(false);
-    auto ans = spi_->Write({write_buffer_, 1}, spi_op_);
-    spi_cs_->Write(true);
-    return ans;
+    return sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(write_buffer_, 1));
   }
 
   /**
@@ -582,9 +599,7 @@ class W25QXX
     write_buffer_[2] = (addr >> 8) & 0xFF;
     write_buffer_[3] = addr & 0xFF;
 
-    spi_cs_->Write(false);
-    ans = spi_->Write({write_buffer_, 4}, spi_op_);
-    spi_cs_->Write(true);
+    ans = sync_rw_(LibXR::RawData{}, LibXR::ConstRawData(write_buffer_, 4));
     if (ans != LibXR::ErrorCode::OK) return ans;
     return WaitBusy(100, timeout);
   }
@@ -651,15 +666,13 @@ class W25QXX
   LibXR::DatabaseRaw<1>* db_ = nullptr;
   LibXR::Flash* flash_ = nullptr;
   LibXR::Flash* database_flash_ = nullptr;
-  LibXR::SPI* spi_;
-  LibXR::GPIO* spi_cs_;
+  LibXR::SPIDevice spi_dev_;
+  LibXR::Sync<&LibXR::BusDevice::Lock> spi_lock_;
+  LibXR::SyncTimed<&LibXR::SPIDevice::ReadAndWrite> sync_rw_;
 
   static constexpr size_t PAGE_SIZE = 256;  ///< 页编程的最大长度 Page program size
   static constexpr size_t WRITE_BUFFER_SIZE =
       (BUFFER_SIZE > PAGE_SIZE ? BUFFER_SIZE : PAGE_SIZE) + 5;  ///< 命令头 5 字节 5-byte header
 
   uint8_t read_buffer_[BUFFER_SIZE + 5], write_buffer_[WRITE_BUFFER_SIZE];
-
-  LibXR::Semaphore spi_sem_;
-  LibXR::SPI::OperationRW spi_op_ = LibXR::SPI::OperationRW(spi_sem_, 32);
 };
